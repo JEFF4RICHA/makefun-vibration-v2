@@ -1,89 +1,181 @@
-import os,json,glob,math,statistics as st
-from bisect import bisect_left
+import json
+import math
+import os
 
-def med(x): return st.median(x) if x else 0.
-def solve(d):
- t=d['timestamps']; v=d['values']; n=len(t)
- def out(s,a=None): return {'label':s,'onset_time':a}
- # near-zero readings represent outages; robust scale ignores sparse low values
- floor=med(v)*.045
- # Separate clearly distinct low/off operating states, based on log-value gaps.
- sv=sorted(v); gaps=[(math.log(sv[i]/sv[i-1]),i) for i in range(1,len(sv)) if sv[i-1]>0 and i>=3 and len(sv)-i>=3]
- if gaps:
-  gap,i=max(gaps)
-  if gap>math.log(1.5) and med(sv[:i])*3<med(sv[i:]):floor=max(floor,math.sqrt(sv[i]*sv[i-1]))
- p=[(a,math.log(b)) for a,b in zip(t,v) if b>floor and b>0]
- if len(p)<15 or p[-1][0]-p[0][0]<14:return out('insufficient_data')
- # isolated sensor jumps, not persistent shifts
- q=[]
- for i,(a,b) in enumerate(p):
-  if 0<i<len(p)-1:
-   l,r=p[i-1][1],p[i+1][1]
-   if abs(l-r)<.23 and abs(b-(l+r)/2)>.65:continue
-  q.append((a,b))
- if len(q)<7:return out('no_change')
- # equal-duration aggregation, robust to bursts of observations
- t0=q[0][0]; end=q[-1][0]; span=end-t0
- width=max(.5,span/160)
- bins={}
- for a,b in q:bins.setdefault(int((a-t0)/width),[]).append((a,b))
- z=[(med([a for a,b in c]),med([b for a,b in c])) for c in bins.values()]
- if len(z)<12:z=q
- if len(z)>220:
-  k=math.ceil(len(z)/220);z=[(med([a for a,b in z[i:i+k]]),med([b for a,b in z[i:i+k]])) for i in range(0,len(z),k)]
- x=[a for a,b in z]; y=[b for a,b in z]; m=len(z)
- if m<7:return out('no_change')
- noise=max(.025,med([abs(y[i]-y[i-1]) for i in range(1,m)])*.9)
- base=med(y[:max(5,m//5)])
- # Small changes of operating level are not material baseline changes.
- sy=sorted(y)
- # C: short terminal departure only, using raw effective observation times
- for k in range(2,6):
-  if len(q)-k<6:continue
-  prev=q[:-k]; tail=q[-k:]; b=med([h for a,h in prev]); jump=med([h for a,h in tail])-b
-  raw_times=[a for a,b in p]; ri=bisect_left(raw_times,tail[0][0]); a=(raw_times[ri-1]+raw_times[ri])/2
-  if p[-1][0]-a<7 and jump>max(.25,3*noise) and min(h for a,h in tail)>b+max(.13,1.6*noise) and med([h for a,h in prev[-max(5,len(prev)//4):]])<b+max(.13,noise*2):
-   if max(h for a,h in prev)<b+jump*.8:return out('insufficient_data')
- if sy[int(.9*(m-1))]-sy[int(.1*(m-1))]<.14:return out('no_change')
- # robust fit of flat/step/ramp/triangle templates on log scale
- def fit(f):
-  mf=sum(f)/m; my=sum(y)/m; den=sum((a-mf)**2 for a in f)
-  slope=max(0.,sum((a-mf)*(b-my) for a,b in zip(f,y))/max(den,1e-12)); intercept=my-slope*mf
-  loss=sum(min(abs(b-intercept-slope*a)**2, 2.5*noise*abs(b-intercept-slope*a)) for a,b in zip(f,y))
-  return loss,slope
- null=sum(min((b-med(y))**2,2.5*noise*abs(b-med(y))) for b in y)
- best=(null,'no_change',None,0.)
- rawt=[a for a,b in p]
- for j in range(3,m-4):
-  a=(x[j-1]+x[j])/2; idx=bisect_left(rawt,a)
-  if idx<6 or len(rawt)-idx<7 or a-rawt[0]<9 or end-a<13:continue
-  delta=[max(0,b-a) for b in x]; duration=end-a
-  for typ,fs in [('sustained_rise',[[h/duration for h in delta],[(h/duration)**2 for h in delta],[(h/duration)**.6 for h in delta]]),('step_stable',[[min(1,h/w) for h in delta] for w in (max(.01,x[j]-a),max(.2,duration*.09),duration*.22)]),('spike_recovery',[[max(0,min(h/(duration*f),(duration-h)/(duration*(1-f)))) for h in delta] for f in (.25,.45,.65)])]:
-   for f in fs:
-    loss,amp=fit(f)
-    if amp<max(.115,2.0*noise):continue
-    loss+=noise**2*(3 if typ!='spike_recovery' else 4)
-    if loss<best[0]:best=(loss,typ,a,amp)
- loss,typ,a,amp=best
- # A pulse can recover early and remain at baseline. Search paired raw boundaries
- # around gaps as well as ordinary readings, using robust group medians.
- bestpulse=None
- for j in range(3,m-4):
-  a0=(x[j-1]+x[j])/2; idx=bisect_left(rawt,a0)
-  if idx<6 or len(rawt)-idx<7 or a0-rawt[0]<10 or end-a0<14:continue
-  pre=med(y[:j])
-  for k in range(j+3,m-2,max(1,m//55)):
-   mid=med(y[j:k]); post=med(y[k:]); amp0=mid-pre
-   if amp0<max(.25,3*noise) or post-pre>amp0*.45 or abs(post-pre)>max(.25,amp0*.45):continue
-   err=sum(min(abs(b-c)**2,2.5*noise*abs(b-c)) for b,c in zip(y,[pre]*j+[mid]*(k-j)+[post]*(m-k)))+5*noise**2
-   if bestpulse is None or err<bestpulse[0]:bestpulse=(err,a0)
- if bestpulse and bestpulse[0]<min(null*.65,loss*.9):return out('spike_recovery',bestpulse[1])
- if typ=='no_change' or loss> null*.85:return out('no_change')
- return out(typ,a)
+
+def read_case():
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    names = [n for n in os.listdir(in_dir) if n.endswith(".in")]
+    if not names:
+        return None, None, None
+    name = sorted(names)[0]
+    stem = name[:-3]
+    with open(os.path.join(in_dir, name), "r", encoding="utf-8") as f:
+        data = json.load(f)
+    return data, out_dir, stem
+
+
+def write_answer(out_dir, stem, label, onset):
+    os.makedirs(out_dir, exist_ok=True)
+    ans = {"label": label, "onset_time": onset}
+    with open(os.path.join(out_dir, stem + ".out"), "w", encoding="utf-8") as f:
+        f.write(json.dumps(ans) + "\n")
+
+
+def med(xs):
+    s = sorted(xs)
+    n = len(s)
+    if n == 0:
+        return 0.0
+    m = n // 2
+    if n % 2:
+        return s[m]
+    return 0.5 * (s[m - 1] + s[m])
+
+
+def pct(xs, q):
+    s = sorted(xs)
+    n = len(s)
+    if n == 0:
+        return 0.0
+    pos = q * (n - 1)
+    lo = int(pos)
+    hi = min(lo + 1, n - 1)
+    frac = pos - lo
+    return s[lo] * (1.0 - frac) + s[hi] * frac
+
+
+def logv(v):
+    return math.log(v) if v > 0 else math.log(1e-9)
+
+
+def find_active(ts, vs):
+    # A reading is active when it is not a near-zero floor value. The
+    # floor sits far below the operating level, so cut at 5% of the
+    # 90th percentile: that keeps a real baseline (even a low one) while
+    # dropping the off-state readings that would fake a long span.
+    if not vs:
+        return []
+    p90 = pct(vs, 0.9)
+    cut = 0.05 * p90
+    return [v > cut for v in vs]
+
+
+def split_onset(t, lv):
+    # Best single change point: maximise the gap between the median log
+    # level before and after the split, requiring enough points each side.
+    n = len(t)
+    best = None
+    for k in range(6, n - 6):
+        before = med(lv[:k])
+        after = med(lv[k:])
+        gap = after - before
+        if best is None or gap > best[0]:
+            best = (gap, k)
+    if best is None:
+        return None, 0.0
+    return best[1], best[0]
+
+
+def refine_onset(at, lv, ci, base, after):
+    # Walk back from the change index to the first reading that clearly
+    # leaves the baseline, so onset lands where the departure begins.
+    # A small step above baseline catches both a gradual rise and a
+    # subtle step; the walk stops at the first reading back at baseline.
+    thr = base + 0.08
+    j = ci
+    while j > 0 and lv[j - 1] > thr:
+        j -= 1
+    if j > 0 and j < len(at):
+        return j, 0.5 * (at[j - 1] + at[j])
+    return j, (at[j] if j < len(at) else at[-1])
+
+
+def classify(ts, vs):
+    act = find_active(ts, vs)
+    at = [t for t, a in zip(ts, act) if a]
+    av = [v for v, a in zip(vs, act) if a]
+    if len(at) < 15:
+        return "insufficient_data", None
+    if at[-1] - at[0] < 14.0:
+        return "insufficient_data", None
+    lv = [logv(v) for v in av]
+    n = len(at)
+    # Early baseline and late level. Take the median of the upper half
+    # of the early readings: that keeps the operating level when a low
+    # stray level recurs, and stays robust to a brief early transient.
+    k = max(6, n // 5)
+    early = lv[:k]
+    lo = pct(early, 0.25)
+    upper = [x for x in early if x >= lo]
+    base = med(upper) if upper else med(early)
+    late = med(lv[-k:])
+    # Peak and its position.
+    peak_i = max(range(n), key=lambda i: lv[i])
+    peak = lv[peak_i]
+    # Post-peak level (median of active readings well after the peak).
+    post = [lv[i] for i in range(n) if at[i] > at[peak_i] + 5.0]
+    post_med = med(post) if len(post) >= 3 else None
+    # Change point and its size.
+    ci, gap = split_onset(at, lv)
+    # Rule C: departure only at the very end, 2-5 elevated readings,
+    # and the tail is too short to confirm.
+    if ci is not None and gap > 0.12:
+        tail_n = n - ci
+        if 2 <= tail_n <= 5:
+            pre_last = at[ci - 1]
+            first_tail = at[ci]
+            midp = 0.5 * (pre_last + first_tail)
+            if at[-1] - midp < 7.0:
+                return "insufficient_data", None
+    # No meaningful change: late level matches baseline.
+    if abs(late - base) < 0.12 and peak - base < 0.5:
+        return "no_change", None
+    # Spike: a clear peak that recovers toward the level just before it.
+    # Measure the pre-spike level locally (just before the peak) so a
+    # recurring low level elsewhere in the series cannot drag it down.
+    pre = [lv[i] for i in range(n)
+           if at[peak_i] - 15.0 <= at[i] <= at[peak_i] - 2.0]
+    pre_spike = med(pre) if len(pre) >= 3 else base
+    if peak - pre_spike > 0.5 and post_med is not None and abs(post_med - pre_spike) < 0.35:
+        oi, onset = refine_onset(at, lv, peak_i, pre_spike, peak)
+        return "spike_recovery", onset
+    # Confirmed change needs enough readings and span after onset.
+    if ci is None or gap <= 0.12:
+        return "no_change", None
+    # Refine the onset first, then judge the spans from where the
+    # departure truly begins (a gradual rise starts well before the
+    # split that maximises the level gap).
+    oi, onset = refine_onset(at, lv, ci, base, late)
+    pre_n = oi
+    post_n = n - oi
+    pre_span = at[oi - 1] - at[0] if oi > 0 else 0.0
+    post_span = at[-1] - at[oi] if oi < n else 0.0
+    if pre_n < 6 or pre_span < 10.0 or post_n < 7 or post_span < 14.0:
+        # Too short to confirm; if the departure is only at the end, Rule C.
+        if post_n <= 5 and post_span < 7.0:
+            return "insufficient_data", None
+        return "no_change", None
+    # Rise vs step: does the level keep climbing after onset, or jump then flatten?
+    mid_i = oi + max(1, (n - oi) // 2)
+    mid_level = med(lv[oi:mid_i]) if mid_i > oi else late
+    if late - mid_level > 0.25 and mid_level - base > 0.2:
+        return "sustained_rise", onset
+    if late - base > 0.12:
+        return "step_stable", onset
+    return "no_change", None
+
 
 def main():
- src=os.getenv('MAKEFUN_INPUT_DIR','/input');dst=os.getenv('MAKEFUN_OUTPUT_DIR','/output');os.makedirs(dst,exist_ok=True)
- for f in sorted(glob.glob(os.path.join(src,'*.in'))):
-  with open(f,encoding='utf-8') as h:d=json.load(h)
-  with open(os.path.join(dst,os.path.basename(f)[:-3]+'.out'),'w',encoding='utf-8') as h:json.dump(solve(d),h,allow_nan=False,separators=(',',':'));h.write('\n')
-if __name__=='__main__':main()
+    data, out_dir, stem = read_case()
+    if data is None:
+        return
+    ts = [float(x) for x in data["timestamps"]]
+    vs = [float(x) for x in data["values"]]
+    label, onset = classify(ts, vs)
+    write_answer(out_dir, stem, label, onset)
+
+
+if __name__ == "__main__":
+    main()
